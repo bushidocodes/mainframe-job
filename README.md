@@ -48,6 +48,30 @@ whether the job succeeds or fails.
 
 A complete, runnable example lives in [`examples/submit-job.ts`](examples/submit-job.ts).
 
+# Running a shell command under UNIX System Services
+
+Plain z/OS batch jobs stay on `submitJob`, which submits the JCL you provide.
+`submitUnixJob` is the UNIX System Services path: it builds a `BPXBATCH` job
+and submits that JCL through the same FTP path.
+
+```ts
+const output = await jes.submitUnixJob("ls -l /tmp", {
+  jobName: "USSLST", // optional; default USSCMD
+  account: "ACCT", // optional accounting information
+  class: "A", // optional; default A
+});
+```
+
+The generated JOB statement follows the card used above
+(`//name JOB ,CLASS=A,MSGCLASS=X`). A command whose `SH` parameter is at most
+100 characters is passed as `PARM='SH …'`. A longer command is passed on an
+in-stream `STDPARM` DD. `STDOUT` and `STDERR` are written to `SYSOUT`, so
+their output comes back in the buffer from `submitJob`.
+
+`buildUnixJobJcl(command, options)` returns that JCL without submitting it.
+Job names follow z/OS rules: 1–8 letters, digits, or national characters
+(`$`, `#`, `@`), not starting with a digit.
+
 # Development
 
 ```sh
