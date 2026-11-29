@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Readable, Writable } from "node:stream";
 import { type AccessOptions, Client } from "basic-ftp";
 import { applyTyprunScan, JclValidationError, validateJcl } from "./jcl.js";
+import { buildUnixJobJcl, type UnixJobOptions, unixJobRemoteFileName } from "./unix-shell.js";
 
 export type { JclProblem } from "./jcl.js";
 export { applyTyprunScan, JclValidationError, validateJcl };
@@ -95,6 +96,27 @@ export class JobEntrySubsystem {
     await client.uploadFrom(source, remoteFileName);
     return await downloadToBuffer(client, remoteFileName);
   }
+
+  /**
+   * Runs a shell command under z/OS UNIX System Services.
+   *
+   * Builds a BPXBATCH job and submits it with {@link submitJob}. `STDOUT`
+   * and `STDERR` are `SYSOUT`, so their text is part of the returned buffer.
+   * Commands whose `SH` parameter fits in 100 characters use `PARM='SH …'`;
+   * longer commands use an in-stream `STDPARM` DD.
+   *
+   * @param command Shell command passed to BPXBATCH (`SH`).
+   * @param options Job card fields, plus the same `validate` and `typrunScan`
+   *                flags as {@link SubmitJobOptions}. Both flags default to off.
+   * @returns The raw job output returned by JES.
+   */
+  async submitUnixJob(
+    command: string,
+    options?: UnixJobOptions & SubmitJobOptions,
+  ): Promise<Buffer> {
+    const jcl = buildUnixJobJcl(command, options);
+    return this.submitJob(Buffer.from(jcl, "ascii"), unixJobRemoteFileName(options), options);
+  }
 }
 
 /** Normalizes the accepted job inputs into something `basic-ftp` can upload. */
@@ -144,3 +166,6 @@ async function downloadToBuffer(client: FtpClient, remoteFileName: string): Prom
   await client.downloadTo(sink, remoteFileName);
   return Buffer.concat(chunks);
 }
+
+export type { UnixJobOptions };
+export { buildUnixJobJcl };

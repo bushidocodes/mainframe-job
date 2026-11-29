@@ -434,11 +434,22 @@ function appendTyprun(lines: TextLine[], indexes: readonly number[]): void {
     return;
   }
 
-  const withComma = params.trimEnd().endsWith(",") ? params : `${params},`;
-  record.body = joinCard(head + withComma, tail);
+  const needsComma = !params.trimEnd().endsWith(",");
+  const withComma = needsComma ? `${params},` : params;
+  const continued = head + withComma;
   const commentText = comment.trim();
-  const extra = commentText === "" ? "// TYPRUN=SCAN" : `// TYPRUN=SCAN ${commentText}`;
-  insertAfter(lines, index, extra);
+  const typrun = commentText === "" ? "TYPRUN=SCAN" : `TYPRUN=SCAN ${commentText}`;
+  if (continued.length <= 71) {
+    record.body = joinCard(continued, tail);
+    insertAfter(lines, index, `// ${typrun}`);
+    return;
+  }
+  // The separating comma does not fit in columns 1–71. Column 72 only marks
+  // the continuation, so the comma has to start the next card's operand.
+  const column72 = tail[0];
+  const marker = column72 == null || column72 === " " ? "X" : column72;
+  record.body = `${record.body.slice(0, 71)}${marker}${tail.slice(1)}`;
+  insertAfter(lines, index, `// ${needsComma ? "," : ""}${typrun}`);
 }
 
 function typrunInsertion(head: string, params: string): string {

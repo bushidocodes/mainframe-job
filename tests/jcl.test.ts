@@ -248,6 +248,14 @@ describe("applyTyprunScan", () => {
     expect(applyTyprunScan(jcl)).toBe(rewritten);
   });
 
+  it("puts the separating comma on the next card when the JOB card fills column 71", () => {
+    const job = "//USSCMD   JOB (AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA),CLASS=A,MSGCLASS=X";
+    expect(job.length).toBe(71);
+    const scanned = applyTyprunScan(`${job}\n//BPX      EXEC PGM=BPXBATCH\n`);
+    expect(scanned.startsWith(`${job}X\n// ,TYPRUN=SCAN\n`)).toBe(true);
+    expect(validateJcl(scanned).filter((entry) => entry.severity === "error")).toEqual([]);
+  });
+
   it("continues the JOB card when TYPRUN=SCAN does not fit in column 71", () => {
     const job = "//ABCDEFGH JOB CLASS=A,MSGCLASS=X,NOTIFY=ABCDEFG,MSGLEVEL=(1,1)";
     const jcl = `${job}\n//STEP EXEC PGM=IEFBR14\n`;
