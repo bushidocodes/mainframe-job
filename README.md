@@ -48,6 +48,34 @@ whether the job succeeds or fails.
 
 A complete, runnable example lives in [`examples/submit-job.ts`](examples/submit-job.ts).
 
+# Checking JCL
+
+`validateJcl(text)` returns problems in a JCL deck and does not connect to a host:
+
+- a record longer than 80 characters is an error; non-blank content past column 72 (columns 73–80, the sequence field z/OS ignores) is a warning
+- a JCL statement starts with `//` (`//*` is a comment, `/*` is a delimiter, and `DD *`, `DD DATA`, or `DLM=` in-stream data is skipped)
+- the first statement is a JOB card
+- a job name, and any other name field, is 1 to 8 alphanumeric or national (`@#$`) characters and does not start with a digit
+- each `//` statement has a valid name field when a name is coded, and an operation of 1 to 8 letters
+
+`submitJob` does none of this unless you opt in. The third argument defaults to off, so existing callers are unchanged.
+
+```ts
+import { validateJcl } from "zos-jes";
+
+const problems = validateJcl(text);
+
+// Reject with JclValidationError before FTP when there is an error.
+// Warnings, such as sequence numbers in columns 73-80, do not reject.
+await jes.submitJob(jcl, "run.jcl", { validate: true });
+
+// Add TYPRUN=SCAN to the first JOB card, or override an existing TYPRUN=,
+// so z/OS syntax-checks the job and does not run it.
+await jes.submitJob(jcl, "run.jcl", { typrunScan: true });
+```
+
+`applyTyprunScan(text)` does that same JOB-card rewrite and returns the text. Quoted text on the card is left alone. The two submit options can be combined.
+
 # Development
 
 ```sh
