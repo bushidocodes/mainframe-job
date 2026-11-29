@@ -1,6 +1,17 @@
 import { Readable, Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { buildUnixJobJcl, type FtpClient, JobEntrySubsystem } from "../src/index";
+import {
+  applyTyprunScan,
+  buildUnixJobJcl,
+  type FtpClient,
+  JobEntrySubsystem,
+  validateJcl,
+} from "../src/index";
+
+/** Columns 1–71. Column 72 is a continuation marker, not statement text. */
+function cardBody(line: string): string {
+  return line.slice(0, 71);
+}
 
 /** Reads the logical BPXBATCH PARM value back out of generated JCL. */
 function logicalParm(jcl: string): string {
@@ -11,10 +22,11 @@ function logicalParm(jcl: string): string {
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
     if (line === undefined) break;
+    const card = cardBody(line);
     const content =
-      i === start ? line.slice(line.indexOf("PARM='") + "PARM='".length) : line.slice(15);
+      i === start ? card.slice(card.indexOf("PARM='") + "PARM='".length) : card.slice(15);
     if (!content.endsWith("'")) {
-      if (line.length !== 71) throw new Error(`unterminated PARM: ${line}`);
+      if (card.length !== 71) throw new Error(`unterminated PARM: ${line}`);
       raw += content;
       continue;
     }
@@ -52,7 +64,8 @@ function assertCardImage(jcl: string): void {
       continue;
     }
     expect(line.startsWith("//")).toBe(true);
-    expect(line.length).toBeLessThanOrEqual(71);
+    expect(line.length).toBeLessThanOrEqual(72);
+    if (line.length === 72) expect(line[71]).toBe("X");
     if (line.includes("DLM=@@")) inStream = true;
   }
   expect(inStream).toBe(false);
@@ -65,6 +78,7 @@ function expectShellCommand(jcl: string, command: string): void {
   expect(jcl).toContain("EXEC PGM=BPXBATCH");
   expect(jcl).toContain("//STDOUT   DD SYSOUT=*");
   expect(jcl).toContain("//STDERR   DD SYSOUT=*");
+  expect(validateJcl(jcl).filter((entry) => entry.severity === "error")).toEqual([]);
   if (jcl.includes("STDPARM")) {
     expect(jcl).not.toContain("PARM=");
     expect(stdparmText(jcl)).toBe(parm);
@@ -279,6 +293,34 @@ describe("JobEntrySubsystem.submitUnixJob", () => {
 
     await expect(jes.submitUnixJob("ls", { jobName: "9BAD" })).rejects.toThrow(/Invalid job name/);
     expect(client.calls).toEqual([]);
+  });
+
+  it("runs the same JCL checks as submitJob when validate is set", async () => {
+    const client = new FakeFtpClient();
+    const jes = new JobEntrySubsystem(connectionOptions, () => client);
+    const command = "x".repeat(97);
+
+    await jes.submitUnixJob(command, { validate: true });
+
+    expect(client.calls[0]).toBe("access");
+    expect(client.uploadedContents).toBe(buildUnixJobJcl(command));
+    expect(
+      validateJcl(client.uploadedContents ?? "").some((entry) => entry.severity === "error"),
+    ).toBe(false);
+  });
+
+  it("adds TYPRUN=SCAN with the same option as submitJob", async () => {
+    const client = new FakeFtpClient();
+    const jes = new JobEntrySubsystem(connectionOptions, () => client);
+    const options = { jobName: "USSLST", account: "ACCT" };
+    const jcl = buildUnixJobJcl("pwd", options);
+
+    await jes.submitUnixJob("pwd", { ...options, typrunScan: true, validate: true });
+
+    expect(client.uploadedContents).toBe(applyTyprunScan(jcl));
+    expect(client.uploadedContents).toContain("TYPRUN=SCAN");
+    expect(client.uploadedContents).toContain("PGM=BPXBATCH");
+    expect(client.calls).toContain("uploadFrom:usslst.jcl");
   });
 
   it("rejects an illegal remote file name before opening FTP", async () => {

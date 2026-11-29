@@ -1,6 +1,9 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { describe, expect, it } from "vitest";
-import { type FtpClient, JobEntrySubsystem } from "../src/index";
+import { type FtpClient, JclValidationError, JobEntrySubsystem } from "../src/index";
 
 /**
  * In-memory stand-in for a `basic-ftp` client. It records every call so tests
@@ -133,5 +136,119 @@ describe("JobEntrySubsystem.submitJob", () => {
     expect(client.calls).toContain("close");
     // The download must not run once the upload has failed.
     expect(client.calls).not.toContain("downloadTo:job.jcl");
+  });
+});
+
+const deck = "//IBMUSER JOB CLASS=A\n//STEP EXEC PGM=IEFBR14\n";
+
+describe("submitJob validation and TYPRUN=SCAN", () => {
+  it("does not validate or rewrite unless asked", async () => {
+    const client = new FakeFtpClient();
+    await newSubsystem(client).submitJob(Buffer.from("not jcl"), "job.jcl", {
+      validate: false,
+      typrunScan: false,
+    });
+    expect(client.uploadedContents).toBe("not jcl");
+
+    const pathClient = new FakeFtpClient();
+    await newSubsystem(pathClient).submitJob("/local/path/to/job.jcl", "job.jcl", {});
+    expect(pathClient.uploadedSource).toBe("/local/path/to/job.jcl");
+  });
+
+  it("rejects invalid JCL before opening an FTP connection", async () => {
+    const client = new FakeFtpClient();
+    let created = 0;
+    const jes = new JobEntrySubsystem(connectionOptions, () => {
+      created += 1;
+      return client;
+    });
+
+    const failure = jes.submitJob(Buffer.from("not jcl"), "job.jcl", { validate: true });
+    await expect(failure).rejects.toBeInstanceOf(JclValidationError);
+    await expect(failure).rejects.toThrow("line 1: JCL statement must start with //");
+    expect(created).toBe(0);
+    expect(client.calls).toEqual([]);
+  });
+
+  it("submits a valid deck and a deck that only has warnings", async () => {
+    const client = new FakeFtpClient();
+    await newSubsystem(client).submitJob(Buffer.from(deck), "job.jcl", { validate: true });
+    expect(client.uploadedContents).toBe(deck);
+
+    const warned = new FakeFtpClient();
+    const line = `${"//IBMUSER JOB CLASS=A".padEnd(72, " ")}SEQ00001`;
+    const jcl = `${line}\n//STEP EXEC PGM=IEFBR14\n`;
+    await newSubsystem(warned).submitJob(Buffer.from(jcl), "job.jcl", { validate: true });
+    expect(warned.uploadedContents).toBe(jcl);
+    expect(warned.calls[0]).toBe("access");
+  });
+
+  it("uploads TYPRUN=SCAN and keeps the JES command sequence", async () => {
+    const client = new FakeFtpClient();
+    await newSubsystem(client).submitJob(Buffer.from(deck), "job.jcl", { typrunScan: true });
+
+    expect(client.uploadedContents).toBe(
+      "//IBMUSER JOB CLASS=A,TYPRUN=SCAN\n//STEP EXEC PGM=IEFBR14\n",
+    );
+    expect(client.calls).toEqual([
+      "access",
+      "send:TYPE A",
+      "send:SITE FILEtype=JES NOJESGETBYDSN",
+      "uploadFrom:job.jcl",
+      "downloadTo:job.jcl",
+      "close",
+    ]);
+  });
+
+  it("overrides TYPRUN on a stream and still validates the deck that is uploaded", async () => {
+    const client = new FakeFtpClient();
+    const jcl = "//IBMUSER JOB TYPRUN=HOLD\n//STEP EXEC PGM=IEFBR14\n";
+    await newSubsystem(client).submitJob(Readable.from(jcl), "job.jcl", {
+      validate: true,
+      typrunScan: true,
+    });
+    expect(client.uploadedContents).toBe("//IBMUSER JOB TYPRUN=SCAN\n//STEP EXEC PGM=IEFBR14\n");
+  });
+
+  it("does not upload when the scanned deck still has errors", async () => {
+    const client = new FakeFtpClient();
+    const jcl = "//1BAD JOB CLASS=A\n//STEP EXEC PGM=IEFBR14\n";
+    await expect(
+      newSubsystem(client).submitJob(Buffer.from(jcl), "job.jcl", {
+        validate: true,
+        typrunScan: true,
+      }),
+    ).rejects.toBeInstanceOf(JclValidationError);
+    expect(client.calls).toEqual([]);
+  });
+
+  it("reports warnings alongside errors and does not open FTP", async () => {
+    const client = new FakeFtpClient();
+    const jcl = ["//IBMUSER JOB CLASS=A".padEnd(72, " ") + "SEQ", "not jcl"].join("\n");
+    const failure = newSubsystem(client)
+      .submitJob(Buffer.from(jcl), "job.jcl", { validate: true })
+      .catch((error: unknown) => error);
+
+    await expect(failure).resolves.toBeInstanceOf(JclValidationError);
+    const error = await failure;
+    if (!(error instanceof JclValidationError)) return;
+    expect(error.problems.map((entry) => entry.severity)).toEqual(["warning", "error"]);
+    expect(error.message).toContain("line 2: JCL statement must start with //");
+    expect(client.calls).toEqual([]);
+  });
+
+  it("reads a file path when TYPRUN=SCAN is requested", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jcl-"));
+    const file = join(dir, "job.jcl");
+    try {
+      await writeFile(file, deck);
+      const client = new FakeFtpClient();
+      await newSubsystem(client).submitJob(file, "job.jcl", { typrunScan: true, validate: true });
+      expect(client.uploadedContents).toBe(
+        "//IBMUSER JOB CLASS=A,TYPRUN=SCAN\n//STEP EXEC PGM=IEFBR14\n",
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

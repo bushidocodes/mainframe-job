@@ -169,7 +169,7 @@ function tryParmExec(parm: string): string[] | undefined {
   const first = `//${" ".repeat(keywordStart - 3)}PARM='${escaped.slice(0, take)}`;
   if (first.length !== 71) return undefined;
 
-  const lines = [`${exec},`, first];
+  const lines = [`${exec},`, markContinued(first)];
   let rest = escaped.slice(take);
   const cont = `//${" ".repeat(13)}`;
   while (rest.length > 0) {
@@ -180,11 +180,16 @@ function tryParmExec(parm: string): string[] | undefined {
     // Column 71 of a continued quoted line is part of the value and cannot
     // be the apostrophe that would end (or split) the JCL string.
     if (rest[55] === "'") return undefined;
-    lines.push(`${cont}${rest.slice(0, 56)}`);
+    lines.push(markContinued(`${cont}${rest.slice(0, 56)}`));
     rest = rest.slice(56);
   }
   lines.push(`${cont}'`);
   return lines;
+}
+
+/** Column 72 marks the continuation. It is not part of the PARM text. */
+function markContinued(line: string): string {
+  return `${line}X`;
 }
 
 /**

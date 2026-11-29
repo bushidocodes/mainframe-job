@@ -1,6 +1,11 @@
+import { readFile } from "node:fs/promises";
 import { Readable, Writable } from "node:stream";
 import { type AccessOptions, Client } from "basic-ftp";
+import { applyTyprunScan, JclValidationError, validateJcl } from "./jcl.js";
 import { buildUnixJobJcl, type UnixJobOptions, unixJobRemoteFileName } from "./unix-shell.js";
+
+export type { JclProblem } from "./jcl.js";
+export { applyTyprunScan, JclValidationError, validateJcl };
 
 /**
  * The slice of a `basic-ftp` {@link Client} that {@link JobEntrySubsystem}
@@ -30,6 +35,23 @@ export type JobEntrySubsystemOptions = AccessOptions;
 export type JobInput = string | Readable | Buffer;
 
 /**
+ * Optional behavior for {@link JobEntrySubsystem.submitJob}.
+ * Both flags default to off, so existing callers are unchanged.
+ */
+export interface SubmitJobOptions {
+  /**
+   * Run {@link validateJcl} and reject with {@link JclValidationError} when it
+   * reports an error. Warnings do not reject the submission. Defaults to false.
+   */
+  validate?: boolean;
+  /**
+   * Add `TYPRUN=SCAN` to the first JOB card, or replace an existing `TYPRUN=`
+   * value, so z/OS checks the syntax and does not run the job. Defaults to false.
+   */
+  typrunScan?: boolean;
+}
+
+/**
  * Submits JCL jobs to the z/OS Job Entry Subsystem (JES) over FTP.
  *
  * z/OS exposes JES through an extended FTP dialect: issuing
@@ -51,19 +73,27 @@ export class JobEntrySubsystem {
    * Submits JCL to JES and resolves with the captured job output.
    *
    * The FTP connection is always closed, whether the job succeeds or fails.
+   * Validation and `TYPRUN=SCAN` run only when {@link SubmitJobOptions} asks
+   * for them, and a validation error is thrown before any FTP command.
    *
    * @param input          JCL to submit (see {@link JobInput}).
    * @param remoteFileName Name to store the JCL as on the host.
+   * @param options        Opt-in validation and `TYPRUN=SCAN`. Both default off.
    * @returns The raw job output returned by JES.
    */
-  async submitJob(input: JobInput, remoteFileName: string): Promise<Buffer> {
+  async submitJob(
+    input: JobInput,
+    remoteFileName: string,
+    options?: SubmitJobOptions,
+  ): Promise<Buffer> {
+    const source = await prepareSubmission(input, options);
     using client = this.createClient();
     await client.access(this.connectionOptions);
     // JCL is text; transfer in ASCII so the host performs EBCDIC translation.
     // SITE must precede the upload so the STOR is handled as a JES submission.
     await client.send("TYPE A");
     await client.send("SITE FILEtype=JES NOJESGETBYDSN");
-    await client.uploadFrom(toUploadSource(input), remoteFileName);
+    await client.uploadFrom(source, remoteFileName);
     return await downloadToBuffer(client, remoteFileName);
   }
 
@@ -76,18 +106,52 @@ export class JobEntrySubsystem {
    * longer commands use an in-stream `STDPARM` DD.
    *
    * @param command Shell command passed to BPXBATCH (`SH`).
-   * @param options Optional job name, account, class, and remote file name.
+   * @param options Job card fields, plus the same `validate` and `typrunScan`
+   *                flags as {@link SubmitJobOptions}. Both flags default to off.
    * @returns The raw job output returned by JES.
    */
-  async submitUnixJob(command: string, options?: UnixJobOptions): Promise<Buffer> {
+  async submitUnixJob(
+    command: string,
+    options?: UnixJobOptions & SubmitJobOptions,
+  ): Promise<Buffer> {
     const jcl = buildUnixJobJcl(command, options);
-    return this.submitJob(Buffer.from(jcl, "ascii"), unixJobRemoteFileName(options));
+    return this.submitJob(Buffer.from(jcl, "ascii"), unixJobRemoteFileName(options), options);
   }
 }
 
 /** Normalizes the accepted job inputs into something `basic-ftp` can upload. */
 function toUploadSource(input: JobInput): Readable | string {
   return Buffer.isBuffer(input) ? Readable.from(input) : input;
+}
+
+/**
+ * Applies the opt-in checks. When neither option is set, the input is forwarded
+ * exactly as before (a string stays a filesystem path and is not read here).
+ */
+async function prepareSubmission(
+  input: JobInput,
+  options: SubmitJobOptions | undefined,
+): Promise<Readable | string> {
+  if (options == null || (!options.validate && !options.typrunScan)) {
+    return toUploadSource(input);
+  }
+  let text = await readJobText(input);
+  if (options.typrunScan) text = applyTyprunScan(text);
+  if (options.validate) {
+    const problems = validateJcl(text);
+    if (problems.some((entry) => entry.severity === "error")) {
+      throw new JclValidationError(problems);
+    }
+  }
+  return Readable.from(Buffer.from(text, "latin1"));
+}
+
+async function readJobText(input: JobInput): Promise<string> {
+  if (typeof input === "string") return await readFile(input, "latin1");
+  if (Buffer.isBuffer(input)) return input.toString("latin1");
+  const chunks: Buffer[] = [];
+  for await (const chunk of input) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks).toString("latin1");
 }
 
 /** Streams a remote file into memory and returns it as a single Buffer. */
